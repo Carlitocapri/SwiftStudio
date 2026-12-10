@@ -9,7 +9,7 @@ import SwiftUI
 struct SwiftStudioApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            RootView()
         }
     }
 }
