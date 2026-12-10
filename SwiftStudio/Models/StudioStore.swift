@@ -370,7 +370,7 @@ final class StudioStore: ObservableObject {
             self.compiledNode = result.node
             self.compiledFileID = fileID
             self.compiledState = result.state
-            self.runtime = PreviewRuntime(declarations: result.state, images: images)
+            self.runtime = PreviewRuntime(declarations: result.state, images: images, views: result.views)
             if !result.state.isEmpty {
                 let names = result.state.map { $0.name }.joined(separator: ", ")
                 self.consoleEntries.append(

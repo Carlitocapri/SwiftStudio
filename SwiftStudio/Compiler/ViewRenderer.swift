@@ -10,11 +10,52 @@ import SwiftUI
 import UIKit
 
 enum ViewRenderer {
-    static func render(_ node: ViewNode, runtime: PreviewRuntime) -> AnyView {
+    static func render(_ node: ViewNode, scope: PreviewScope, depth: Int = 0) -> AnyView {
+        guard depth < 12 else { return AnyView(EmptyView()) }
+
+        switch node.kind {
+        case .conditional(let condition, let thenBranch, let elseBranch):
+            let branch = scope.runtime.isTrue(condition, locals: scope.locals) ? thenBranch : elseBranch
+            var view = AnyView(content(branch, scope: scope, depth: depth))
+            for spec in node.modifiers {
+                view = apply(spec, to: view)
+            }
+            return view
+
+        case .each(let collection, let itemName, let children):
+            let elements = scope.runtime.elements(of: collection)
+            var view = AnyView(
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(elements.enumerated()), id: \.offset) { item in
+                        renderChildren(children, scope: scope.scoped([itemName: item.element]), depth: depth)
+                    }
+                }
+            )
+            for spec in node.modifiers {
+                view = apply(spec, to: view)
+            }
+            return view
+
+        case .custom(let name, let bindings):
+            guard let body = scope.runtime.views[name] else { return AnyView(EmptyView()) }
+            var locals: [String: PreviewValue] = [:]
+            for binding in bindings {
+                locals[binding.name] = scope.runtime.evaluate(binding.expression, locals: scope.locals)
+            }
+            var view = render(body, scope: scope.scoped(locals), depth: depth + 1)
+            for spec in node.modifiers {
+                view = apply(spec, to: view)
+            }
+            return view
+
+        default:
+            break
+        }
+
         // Text carries its own typography modifiers, which must be applied to the
         // Text itself before it is erased to AnyView.
-        if case .text(let template)? = node.leaf {
-            var content = PreviewText.render(template, runtime: runtime)
+        if case .leaf(.text(let template)) = node.kind {
+            var content = scope.display(expression: template)
             for spec in node.modifiers where spec.name == "textCase" {
                 let value = spec.args.joined(separator: " ").lowercased()
                 if value.contains("uppercase") { content = content.uppercased() }
@@ -34,11 +75,25 @@ enum ViewRenderer {
             return view
         }
 
-        var view = AnyView(baseView(for: node, runtime: runtime))
+        var view = AnyView(baseView(for: node, scope: scope, depth: depth))
         for spec in node.modifiers {
             view = apply(spec, to: view)
         }
         return view
+    }
+
+    private static func content(_ children: [ViewNode], scope: PreviewScope, depth: Int) -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(children.enumerated()), id: \.offset) { item in
+                    render(item.element, scope: scope, depth: depth + 1)
+                }
+            }
+        )
+    }
+
+    private static func renderChildren(_ children: [ViewNode], scope: PreviewScope, depth: Int) -> AnyView {
+        content(children, scope: scope, depth: depth)
     }
 
     // MARK: - Base views
@@ -48,52 +103,71 @@ enum ViewRenderer {
         case horizontal
     }
 
-    private static func baseView(for node: ViewNode, runtime: PreviewRuntime) -> AnyView {
-        if let container = node.container {
+    private static func baseView(for node: ViewNode, scope: PreviewScope, depth: Int) -> AnyView {
+        if case .container(let container, let children) = node.kind {
             switch container {
-            case .vstack, .list, .form, .group, .scroll, .navigationStack, .navigationView:
-                return stack(.vertical, children: node.children, spacing: container == .group ? 8 : 12, runtime: runtime)
-            case .hstack:
-                return stack(.horizontal, children: node.children, spacing: 12, runtime: runtime)
+            case .vstack, .list, .form, .group, .scroll, .navigationStack, .navigationView,
+                 .windowGroup, .grid, .section, .lazyVStack:
+                return stack(
+                    .vertical,
+                    children: children,
+                    spacing: container == .group ? 8 : 12,
+                    scope: scope,
+                    depth: depth
+                )
+            case .hstack, .gridRow, .lazyHStack:
+                return stack(.horizontal, children: children, spacing: 12, scope: scope, depth: depth)
             case .zstack:
                 return AnyView(
                     ZStack {
-                        ForEach(Array(node.children.enumerated()), id: \.offset) { item in
-                            render(item.element, runtime: runtime)
+                        ForEach(Array(children.enumerated()), id: \.offset) { item in
+                            render(item.element, scope: scope, depth: depth + 1)
                         }
                     }
                 )
             }
         }
 
-        if let leaf = node.leaf {
+        if case .leaf(let leaf) = node.kind {
             switch leaf {
             case .text(let template):
                 return AnyView(
-                    Text(PreviewText.render(template, runtime: runtime))
+                    Text(scope.display(expression: template))
                         .fixedSize(horizontal: false, vertical: true)
                 )
             case .image(let name):
-                return image(named: name, runtime: runtime) ?? AnyView(ImagePlaceholder())
+                return image(named: name, scope: scope) ?? AnyView(ImagePlaceholder())
             case .color(let spec):
                 return AnyView(color(for: spec).frame(maxWidth: .infinity, maxHeight: .infinity))
             case .button(let template, let actions):
-                return button(title: PreviewText.render(template, runtime: runtime), actions: actions, runtime: runtime)
+                return button(title: scope.display(expression: template), actions: actions, scope: scope)
             case .toggle(let template, let binding):
-                return toggle(title: PreviewText.render(template, runtime: runtime), binding: binding, runtime: runtime)
+                return toggle(title: scope.display(expression: template), binding: binding, scope: scope)
+            case .textField(let prompt, let binding):
+                return textField(prompt: scope.display(expression: prompt), binding: binding, scope: scope)
+            case .slider(let binding, let lower, let upper):
+                return slider(binding: binding, lower: lower, upper: upper, scope: scope)
+            case .stepper(let template, let binding, let lower, let upper):
+                return stepper(
+                    title: scope.display(expression: template),
+                    binding: binding,
+                    lower: lower,
+                    upper: upper,
+                    scope: scope
+                )
             case .spacer:
                 return AnyView(Color.clear.frame(width: 12, height: 12))
             case .divider:
                 return AnyView(Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1))
             case .shape(let name):
                 return shapeView(named: name)
-            case .label(let title, let symbol):
+            case .label(let template, let symbol):
                 return AnyView(
                     HStack(spacing: 8) {
                         if UIImage(systemName: symbol) != nil {
                             Image(systemName: symbol)
                         }
-                        Text(PreviewText.render(title, runtime: runtime))
+                        Text(scope.display(expression: template))
                     }
                 )
             case .progress:
@@ -104,13 +178,19 @@ enum ViewRenderer {
         return AnyView(EmptyView())
     }
 
-    private static func stack(_ axis: StackAxis, children: [ViewNode], spacing: CGFloat, runtime: PreviewRuntime) -> AnyView {
+    private static func stack(
+        _ axis: StackAxis,
+        children: [ViewNode],
+        spacing: CGFloat,
+        scope: PreviewScope,
+        depth: Int
+    ) -> AnyView {
         switch axis {
         case .vertical:
             return AnyView(
                 VStack(alignment: .leading, spacing: spacing) {
                     ForEach(Array(children.enumerated()), id: \.offset) { item in
-                        render(item.element, runtime: runtime)
+                        render(item.element, scope: scope, depth: depth + 1)
                     }
                 }
             )
@@ -118,17 +198,17 @@ enum ViewRenderer {
             return AnyView(
                 HStack(alignment: .center, spacing: spacing) {
                     ForEach(Array(children.enumerated()), id: \.offset) { item in
-                        render(item.element, runtime: runtime)
+                        render(item.element, scope: scope, depth: depth + 1)
                     }
                 }
             )
         }
     }
 
-    private static func button(title: String, actions: [PreviewAction], runtime: PreviewRuntime) -> AnyView {
+    private static func button(title: String, actions: [PreviewAction], scope: PreviewScope) -> AnyView {
         AnyView(
             Button {
-                runtime.perform(actions)
+                scope.runtime.perform(actions)
             } label: {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
@@ -141,18 +221,53 @@ enum ViewRenderer {
         )
     }
 
-    private static func toggle(title: String, binding: String?, runtime: PreviewRuntime) -> AnyView {
-        if let binding, runtime.hasValues {
-            return AnyView(Toggle(title, isOn: runtime.binding(for: binding)))
+    private static func toggle(title: String, binding: String?, scope: PreviewScope) -> AnyView {
+        if let binding, scope.runtime.hasValues {
+            return AnyView(Toggle(title, isOn: scope.runtime.boolBinding(for: binding)))
         }
         return AnyView(UnboundToggle(title: title))
     }
 
-    private static func image(named name: String, runtime: PreviewRuntime) -> AnyView? {
+    private static func textField(prompt: String, binding: String?, scope: PreviewScope) -> AnyView {
+        if let binding {
+            return AnyView(
+                TextField(prompt, text: scope.runtime.stringBinding(for: binding))
+                    .textFieldStyle(.roundedBorder)
+            )
+        }
+        return AnyView(UnboundTextField(prompt: prompt))
+    }
+
+    private static func slider(binding: String?, lower: Double, upper: Double, scope: PreviewScope) -> AnyView {
+        let bounds = lower...max(lower, upper)
+        if let binding {
+            return AnyView(Slider(value: scope.runtime.doubleBinding(for: binding), in: bounds))
+        }
+        return AnyView(UnboundSlider(bounds: bounds))
+    }
+
+    private static func stepper(
+        title: String,
+        binding: String?,
+        lower: Double,
+        upper: Double,
+        scope: PreviewScope
+    ) -> AnyView {
+        let range = Int(lower)...Int(max(lower, upper))
+        if let binding {
+            return AnyView(
+                Stepper(title, value: scope.runtime.intBinding(for: binding), in: range)
+                    .font(.subheadline)
+            )
+        }
+        return AnyView(Text(title).font(.subheadline))
+    }
+
+    private static func image(named name: String, scope: PreviewScope) -> AnyView? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        if let photo = runtime.image(named: trimmed) {
+        if let photo = scope.runtime.image(named: trimmed) {
             return AnyView(
                 Image(uiImage: photo)
                     .resizable()
@@ -1126,6 +1241,30 @@ private struct UnboundToggle: View {
 
     var body: some View {
         Toggle(title, isOn: $isOn)
+    }
+}
+
+private struct UnboundTextField: View {
+    let prompt: String
+    @State private var text = ""
+
+    var body: some View {
+        TextField(prompt, text: $text)
+            .textFieldStyle(.roundedBorder)
+    }
+}
+
+private struct UnboundSlider: View {
+    let bounds: ClosedRange<Double>
+    @State private var value: Double
+
+    init(bounds: ClosedRange<Double>) {
+        self.bounds = bounds
+        _value = State(initialValue: bounds.lowerBound)
+    }
+
+    var body: some View {
+        Slider(value: $value, in: bounds)
     }
 }
 

@@ -240,7 +240,7 @@ struct PreviewCanvas: View {
 
         GeometryReader { proxy in
             ScrollView {
-                ViewRenderer.render(node, runtime: runtime)
+                ViewRenderer.render(node, scope: PreviewScope(runtime: runtime))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, PreviewScreenInsets.horizontal)
                     .padding(.top, PreviewScreenInsets.top)
